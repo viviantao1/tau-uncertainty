@@ -7,6 +7,7 @@ Then or (C + reg I)^-1, via Woodbury only needs the Gram G = A^T A and the proje
 
 Q and U are cleaned together as one vector with one set of weights, half difference only changes noise (same weights)
 """
+import warnings
 import healpy as hp
 import numpy as np
 
@@ -65,33 +66,68 @@ def _cov(X, XA, M, reg):
     X = X.reshape(len(X), -1) # combine Q and U into one vector, X is (number of maps, 2Npix)
     return XA @ M @ XA.T if reg is None else (X @ X.T - XA @ M @ XA.T) / reg   # Eq 4
 
-def ilc(X, XA, M, reg=None, Y=None, YA=None):
-    A = _cov(X, XA, M, reg)
-    if Y is not None: # half-difference maps Y (and YA = Y A): noise term Y C^-1 Y^T is subtracted so the weights minimise the foreground residual
-        A = A - _cov(Y, YA, M, reg)
+def _solve(A, debiased):
+    # weights from the ILC cost matrix A
+    if debiased:
         T = np.vstack([-np.ones(len(A)-1), np.eye(len(A)-1)])
         if np.linalg.eigvalsh(T.T @ A @ T)[0] <= 0:
             raise RuntimeError("debiased ILC cost not positive definite: noise too large or foregrounds degenerate")
     w = np.linalg.pinv(A).sum(axis=0) # inverse of e A^+ is A^+ e
-    w /= w.sum() # Eq 5, weights sum to 1
-    return w
+    return w / w.sum() # Eq 5, weights sum to 1
+
+def ilc(X, XA, M, reg=None, Y=None, YA=None):
+    A = _cov(X, XA, M, reg)
+    if Y is not None: # half-difference maps Y (and YA = Y A): noise term Y C^-1 Y^T is subtracted so the weights minimise the foreground residual
+        A = A - _cov(Y, YA, M, reg)
+    return _solve(A, Y is not None)
+
+def ilc_fixed_point(X, XA, lam, V, noise_var, reg_floor, reg0, Y=None, YA=None, tol=1e-6, maxiter=20):
+    # reg = sum_k w_k^2 noise_var_k + reg_floor, the white-noise variance of the cleaned map, solved self-consistently
+    # (G + reg I)^-1 = V diag(1/(lam + reg)) V^T, so each iteration is only small matrix products
+    def gram_terms(Z, ZA):
+        Z = Z.reshape(len(Z), -1)
+        ZAV = ZA @ V
+        return Z @ Z.T, ZAV
+    XX, XAV = gram_terms(X, XA)
+    YY, YAV = gram_terms(Y, YA) if Y is not None else (None, None)
+    reg = reg0
+    for it in range(1, maxiter + 1):
+        d = 1 / (lam + reg)
+        A = (XX - (XAV * d) @ XAV.T) / reg # Eq 4 via Woodbury, same as _cov
+        if Y is not None:
+            A = A - (YY - (YAV * d) @ YAV.T) / reg
+        w = _solve(A, Y is not None)
+        new = np.sum(w**2 * noise_var) + reg_floor
+        change = abs(new - reg) / reg
+        if change <= tol:
+            return w, reg, it # w was solved with this reg
+        reg, used = new, reg
+    warnings.warn(f"fixed-point reg did not converge in {maxiter} iterations (last relative change {change:.2e})")
+    return w, used, maxiter
 
 def setup(mask, nside, cl, fwhm_deg=9.0, cutoff=1e-7, lmax=None, reg=None, spin=0):
     # meant to be computed once and reused for many simulations with the same mask, nside, and Cl
     c = cmb_spectrum(nside, cl, fwhm_deg, lmax, cutoff if reg is None else 0.0, spin) # builds spectrum
     m = mask > 0.5
     G1 = gram(m, c, nside) # G = A_m^T A_m for the pixels with mask, only on the mask and Cl (no noise)
-    return dict(c=c, m=m, nside=nside, reg=reg, spin=spin, cutoff=cutoff, G1=G1,
-                M1=mode_inverse(G1, cutoff, reg))
+    pre = dict(c=c, m=m, nside=nside, reg=reg, spin=spin, cutoff=cutoff, G1=G1,
+               M1=mode_inverse(G1, cutoff, reg))
+    if reg is not None:
+        pre["lam"], pre["V"] = np.linalg.eigh(G1) # for the fixed-point reg: any (G + reg I)^-1 without a new inverse
+    return pre
 
 def with_reg(pre, reg):
     assert pre["reg"] is not None and reg is not None, "with_reg needs setup(reg=...) and a reg" # DOES NOT WORK with pre from pinv mode
     return dict(pre, reg=reg, M1=mode_inverse(pre["G1"], pre["cutoff"], reg)) # copies pre and replaces reg and M1, reuses cached Gram G1
 
 def method2_foreground_cleaning(maps, mask=None, nside=None, cl=None, fwhm_deg=9.0, cutoff=1e-7, lmax=None,
-                                reg=None, spin=2, pre=None, half_diff=None):
+                                reg=None, spin=2, pre=None, half_diff=None,
+                                noise_var=None, reg_floor=0.0, reg0=None, tol=1e-6, maxiter=20):
     # Pass pre=setup() to skip the (mask only) Gram computation for repeat simulations
     # half_diff: optional (split1 - split2) / 2 maps, same shape as maps, maps must be the split mean (x1 + x2) / 2. Use reg (not reg=None) with half_diff
+    # noise_var: optional per-channel white-noise variance per pixel (same pixels as maps). If given, reg is solved per call as
+    #   reg = sum_k w_k^2 noise_var_k + reg_floor (fixed point, starting at reg0 or max(noise_var) + reg_floor),
+    #   and the return is (y, w1, reg, n_iter) instead of (y, w1). Needs pre built with setup(reg=...)
     pre = setup(mask, nside, cl, fwhm_deg, cutoff, lmax, reg, spin) if pre is None else pre # reuse precomputed Gram and mode_inverse
     c, m, nside, reg, spin = pre["c"], pre["m"], pre["nside"], pre["reg"], pre["spin"]
     X = np.array(maps, dtype=float).reshape(len(maps), len(c), -1)
@@ -101,6 +137,13 @@ def method2_foreground_cleaning(maps, mask=None, nside=None, cl=None, fwhm_deg=9
         if spin == 0:
             Y -= Y.mean(axis=2, keepdims=True)
         Ym = Y * m
-    w1 = ilc(Xm, _project(Xm, c, nside), pre["M1"], reg, Ym, None if Ym is None else _project(Ym, c, nside)) # compute Xm A, Ym A, and solve for weights
+    XmA, YmA = _project(Xm, c, nside), None if Ym is None else _project(Ym, c, nside) # Xm A, Ym A
+    if noise_var is not None:
+        assert "lam" in pre, "fixed-point reg needs pre from setup(reg=...)"
+        noise_var = np.asarray(noise_var, dtype=float)
+        reg0 = noise_var.max() + reg_floor if reg0 is None else reg0
+        w1, reg, n_iter = ilc_fixed_point(Xm, XmA, pre["lam"], pre["V"], noise_var, reg_floor, reg0, Ym, YmA, tol, maxiter)
+        return np.tensordot(w1, X, 1), w1, reg, n_iter
+    w1 = ilc(Xm, XmA, pre["M1"], reg, Ym, YmA) # solve for weights
     y = np.tensordot(w1, X, 1) # applies weights to full maps --> cleaned maps
     return y, w1

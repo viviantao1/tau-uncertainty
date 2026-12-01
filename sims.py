@@ -25,7 +25,7 @@ grid_min, grid_max, grid_size = 0, 0.15, 500
 DELL = 3
 reg_sigma = 0.02 * nside_sim / nside_xqml
 
-filename = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
+FILENAME = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
 filename128 = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f070_nside128_C.fits"
 CACHE = "cache"   # delete this folder to force a recompute
 
@@ -100,15 +100,21 @@ tau_grid = np.linspace(grid_min, grid_max, grid_size)
 
 EE_grid = EE_cubicspline(tau_grid)
 
-lmins = np.arange(2, lmax_xqml + 1 - DELL + 1, DELL)[:(lmax_xqml - 1) // DELL]
-lmaxs = lmins + DELL
-lmaxs[-1] = lmax_xqml + 1  # fromdeltal drops leftover ells, unmodelled power leaks into all bins
-bins = xqml.Bins(lmins, lmaxs)
+def set_bins(dell):
+    # (re)builds the ell binning globals for bin width dell
+    global DELL, bins, ell_bins_xqml, EE_grid_binned_xqml
+    DELL = dell
+    lmins = np.arange(2, lmax_xqml + 1 - DELL + 1, DELL)[:(lmax_xqml - 1) // DELL]
+    lmaxs = lmins + DELL
+    lmaxs[-1] = lmax_xqml + 1  # fromdeltal drops leftover ells, unmodelled power leaks into all bins
+    bins = xqml.Bins(lmins, lmaxs)
+    ell_bins_xqml = bins.lbin
+    EE_grid_binned_xqml = bins.bin_spectra(EE_grid, Dl=True) # no weighting is done since function assumes input and output are both Dl
+
+set_bins(DELL)
 ell_xqml = np.arange(2, lmax_xqml+1)
-ell_bins_xqml = bins.lbin
 ell_index_xqml = np.array([np.where(ls_xqml == L)[0][0] for L in ell_xqml])
 ell_grid = np.arange(EE_grid.shape[1])
-EE_grid_binned_xqml = bins.bin_spectra(EE_grid, Dl=True) # no weighting is done since function assumes input and output are both Dl
 
 EE_input_xqml = np.array(true_spectra_xqml[1][:lmax_xqml + 1], copy=True)
 EE_input_xqml[ell_xqml] = EE_cubicspline(0.054)[ell_xqml]
@@ -127,7 +133,7 @@ def create_mask (filename, class_mask=True, nside=nside_xqml):
     else:
         return m
 
-m16 = hp.read_map(filename)
+m16 = hp.read_map(FILENAME)
 m128 = hp.read_map(filename128)
 # mask = create_mask(filename, class_mask=True, nside=nside_xqml)
 
@@ -171,34 +177,43 @@ def original_ilc(nside, s, sigma_pix, npix, Nl):
 
     return chat, Nl_eff
 
-def ilc(nside, s, sigma_pix, npix, Nl):
-    # two noise splits; one set of weights, fit on their mean with the noise term removed via the half-difference
-    n1 = np.random.randn(3, npix) * sigma_pix * np.array([[0.], [1.], [1.]])  # independent Q,U noise; T = 0
-    n2 = np.random.randn(3, npix) * sigma_pix * np.array([[0.], [1.], [1.]])
+def ilc(s, sig, npix, reg_mode="fixedpoint"):
+    # two noise splits per channel; one set of weights, fit on their mean with the noise term removed via the half-difference
+    # sig: per-pixel noise sigma at nside_sim for the (23, 93, 353) channels
+    # reg_mode: "fixedpoint" solves reg = sum_k w_k^2 sig_k^2 + reg_sigma^2 per sim; "legacy" uses pre["reg"] as set in run_noise
+    qu_only = np.array([[0.], [1.], [1.]])  # independent Q,U noise; T = 0
+    n1, n2 = np.zeros((3, 3, npix)), np.zeros((3, 3, npix))  # (channel, TQU, pixel)
+    n1[1] = np.random.randn(3, npix) * sig[1] * qu_only  # 93 drawn first: with no 23/353 noise the random stream matches the old code
+    n2[1] = np.random.randn(3, npix) * sig[1] * qu_only
+    for k in (0, 2):
+        if sig[k] > 0:
+            n1[k] = np.random.randn(3, npix) * sig[k] * qu_only
+            n2[k] = np.random.randn(3, npix) * sig[k] * qu_only
 
-    combined23 = s + total23
-    combined93 = s + total93 + (n1 + n2) / 2 # make n1, n2 into array for noise in different channels
-    combined353 = s + total353
+    maps = s + np.array([total23, total93, total353]) + (n1 + n2) / 2
+    qu = maps[:, 1:, :]
+    half_diff = (n1 - n2)[:, 1:] / 2
 
     mean_clean = np.zeros((3, npix))
-    maps = np.array([combined23, combined93, combined353])
-    qu = maps[:, 1:, :]
+    if reg_mode == "fixedpoint":
+        mean_clean[1:], w1, reg, n_iter = pilc.method2_foreground_cleaning(
+            qu, pre=pre, half_diff=half_diff,
+            noise_var=sig**2, reg_floor=reg_sigma**2, reg0=sig[1]**2 + reg_sigma**2)
+    else:
+        mean_clean[1:], w1 = pilc.method2_foreground_cleaning(qu, pre=pre, half_diff=half_diff)
+        reg, n_iter = pre["reg"], 0
+    noise_clean = np.tensordot(w1, (n1 - n2) / 2, 1)  # each split carries sum_k w_k n_k
 
-    half_diff = np.zeros_like(qu)
-    half_diff[1] = (n1[1:] - n2[1:]) / 2  # only 93 GHz has noise half_diff = (n1[:, 1:] - n2[:, 1:]) / 2
+    return mean_clean + noise_clean, mean_clean - noise_clean, dict(w=w1, reg=reg, n_iter=n_iter)
 
-    mean_clean[1:], w1 = pilc.method2_foreground_cleaning(qu, pre=pre, half_diff=half_diff)
-    noise_clean = w1[1] * (n1 - n2) / 2 # noise_clean = np.tensordot(w1, (n1 - n2) / 2, 1)
-
-    return mean_clean + noise_clean, mean_clean - noise_clean, w1 #Nl is wrong here
-
-def generate_maps(noise, nside, foregrounds=True):
-    # generates sims with foregrounds
+def generate_maps(noise, nside, foregrounds=True, noise23=0.0, noise353=0.0, reg_mode="fixedpoint"):
+    # generates sims with foregrounds; noise, noise23, noise353 in uK-arcmin for the 93, 23, 353 channels
     sigma_pix, npix, Nl = noise_calcs(noise, nside)
     s = hp.synfast(true_spectra_sim, nside, lmax=lmax_sim, new=True, pol=True)
 
     if foregrounds:
-        return ilc(nside, s, sigma_pix, npix, Nl)
+        sig = np.array([noise_calcs(noise23, nside)[0], sigma_pix, noise_calcs(noise353, nside)[0]])
+        return ilc(s, sig, npix, reg_mode)
     else:
         n1 = np.random.randn(3, npix) * sigma_pix * np.array([[0.], [1.], [1.]])  # independent Q,U noise; T = 0
         n2 = np.random.randn(3, npix) * sigma_pix * np.array([[0.], [1.], [1.]])  # independent Q,U noise; T = 0
@@ -230,8 +245,10 @@ def downgrade(maps, fwhm_deg, nside_out):
     return np.vstack([np.zeros(hp.nside2npix(nside_out)), hp.alm2map_spin(alm, nside_out, 2, lmax)])
 
 # ---------------------------------------------------------------- xQML simulations
-def simulation_setup(noise, mask, nside=nside_xqml, fwhm=0):
-    sigma_pix, npix, _ = noise_calcs(noise, nside)
+def simulation_setup(noise, mask, nside=nside_xqml, fwhm=0, sigma_pix=None):
+    # sigma_pix: per-pixel white-noise sigma at nside for NoiseVar; default is the 93 GHz noise alone
+    if sigma_pix is None:
+        sigma_pix = noise_calcs(noise, nside)[0]
 
     unmasked_pix = np.count_nonzero(mask)
     NoiseVar = (sigma_pix**2 * np.eye(2*unmasked_pix))
@@ -255,9 +272,9 @@ def simulation_setup(noise, mask, nside=nside_xqml, fwhm=0):
     icovariance_EE = np.linalg.inv(covariance_EE)
     return esti, icovariance_EE
 
-def run_single_simulation(noise, nside_sim, nside_xqml, fwhm, icovariance_EE, esti, mask, xqml=True):
+def run_single_simulation(noise, nside_sim, nside_xqml, fwhm, icovariance_EE, esti, mask, xqml=True, ilc_kw=None):
     # generate sims and foregrounds, then does ILC
-    map1, map2, w1 = generate_maps(noise, nside=nside_sim, foregrounds=True)
+    map1, map2, info = generate_maps(noise, nside=nside_sim, foregrounds=True, **(ilc_kw or {}))
 
     # downgrade maps to nside_xqml with smoothing
     map1_downgraded = downgrade(map1, fwhm, nside_out=nside_xqml)
@@ -273,19 +290,20 @@ def run_single_simulation(noise, nside_sim, nside_xqml, fwhm, icovariance_EE, es
         residual = Clhat_cross[None, :] - EE_grid_binned_xqml        # (ntau, nbins)
         chi2_cross = np.einsum('ti,ij,tj->t', residual, icovariance_EE, residual)  # no logdet: M is fixed
 
-    return tau_grid[np.argmin(chi2_cross)], Clhat_cross
+    return tau_grid[np.argmin(chi2_cross)], Clhat_cross, info
 
-def run_full_simulations(noise, nside_sim, nside_xqml, fwhm, mask, num_simulations):
-    tau_estimates, cls = [], []
+def run_full_simulations(noise, nside_sim, nside_xqml, fwhm, mask, num_simulations, ilc_kw=None, sigma_pix_xqml=None):
+    tau_estimates, cls, infos = [], [], []
 
-    esti, icovariance_EE = simulation_setup(noise, mask, nside_xqml, fwhm)
+    esti, icovariance_EE = simulation_setup(noise, mask, nside_xqml, fwhm, sigma_pix=sigma_pix_xqml)
 
     for i in range(num_simulations):
-        tau_estimate, cl = run_single_simulation(noise, nside_sim, nside_xqml, fwhm, icovariance_EE, esti, mask, xqml=True)
+        tau_estimate, cl, info = run_single_simulation(noise, nside_sim, nside_xqml, fwhm, icovariance_EE, esti, mask, xqml=True, ilc_kw=ilc_kw)
         tau_estimates.append(tau_estimate)
         cls.append(cl)
+        infos.append(info)
 
-    return np.array(tau_estimates), np.array(cls)   # (nsim,), (nsim, nbins)
+    return np.array(tau_estimates), np.array(cls), infos   # (nsim,), (nsim, nbins), per-sim ILC info
 
 # ---------------------------------------------------------------- sigma_tau plot drivers
 def sigma_tau_plot(noises, nsim):
@@ -294,28 +312,50 @@ def sigma_tau_plot(noises, nsim):
 
     for n in noises:
         print(n)
-        auto, _ = run_full_simulations(n, nside_sim, nside_xqml, 9, mask, nsim)
+        auto = run_full_simulations(n, nside_sim, nside_xqml, 9, mask, nsim)[0]
         sigma_tau.append(auto.std())
         bias_tau.append(auto.mean() - 0.054)
 
     return np.array(sigma_tau), np.array(bias_tau)
 
-def run_noise(args):
-    n, seed, nsim, threads = args
-    global pre                                   # ilc() reads the global `pre`
-    np.random.seed(seed)
-    sigma_pix, _, _ = noise_calcs(n, nside_sim)
-    pre = pilc.with_reg(pre0, sigma_pix**2 + reg_sigma**2)
-    with threadpool_limits(limits=threads):
-        auto, cls = run_full_simulations(n, nside_sim, nside_xqml, 9, mask, nsim)
-    return auto.std(), auto.mean() - 0.054, cls.mean(axis=0), cls.std(axis=0)
+DEFAULT_CFG = dict(noise23=0.0, noise353=0.0, reg_mode="fixedpoint", noisevar_mode="white", n_pilot=10)
 
-def sigma_tau_plot_parallel(noises, nsim, threads=2):
+def run_noise(args):
+    n, seed, nsim, threads, cfg = args
+    global pre                                   # ilc() reads the global `pre`
+    sigma_pix, _, _ = noise_calcs(n, nside_sim)
+    # legacy: reg from the 93 GHz noise only; fixedpoint: ilc() solves reg per sim from pre0's eigendecomposition
+    pre = pilc.with_reg(pre0, sigma_pix**2 + reg_sigma**2) if cfg["reg_mode"] == "legacy" else pre0
+    ilc_kw = dict(noise23=cfg["noise23"], noise353=cfg["noise353"], reg_mode=cfg["reg_mode"])
+    noise_k = np.array([cfg["noise23"], n, cfg["noise353"]])   # uK-arcmin per channel (23, 93, 353)
+
+    with threadpool_limits(limits=threads):
+        sigma_pix_xqml, noise_eff_pilot = None, np.nan
+        if cfg["noisevar_mode"] == "white":
+            # pilots on their own random stream: NoiseVar = white noise of the ILC-weighted map, averaged over pilots
+            np.random.seed(seed + 1_000_000)
+            pw = np.array([generate_maps(n, nside_sim, **ilc_kw)[2]["w"] for _ in range(cfg["n_pilot"])])
+            noise_eff_pilot = np.sqrt(np.mean(np.sum(pw**2 * noise_k**2, axis=1)))   # uK-arcmin
+            sigma_pix_xqml = noise_calcs(noise_eff_pilot, nside_xqml)[0]
+        np.random.seed(seed)   # main sims are the same realizations with or without pilots
+        auto, cls, infos = run_full_simulations(n, nside_sim, nside_xqml, 9, mask, nsim, ilc_kw, sigma_pix_xqml)
+
+    w = np.array([i["w"] for i in infos])
+    noise_eff = np.sqrt(np.sum(w**2 * noise_k**2, axis=1))   # per-sim effective noise of the cleaned map, uK-arcmin
+    diag = dict(noise_eff_pilot=noise_eff_pilot, noise_eff_mean=noise_eff.mean(), noise_eff_std=noise_eff.std(),
+                reg_mean=np.mean([i["reg"] for i in infos]), w_mean=w.mean(axis=0), w_std=w.std(axis=0),
+                n_iter_max=max(i["n_iter"] for i in infos))
+    return auto.std(), auto.mean() - 0.054, cls.mean(axis=0), cls.std(axis=0), diag
+
+def sigma_tau_plot_parallel(noises, nsim, threads=2, cfg=None):
     # runs one noise level at a time: forking after CAMB/pilc.setup used threads can hang
-    seeds = np.random.SeedSequence(1234).spawn(len(noises))
-    jobs = [(n, s.generate_state(1)[0], nsim, threads) for n, s in zip(noises, seeds)]
+    cfg = {**DEFAULT_CFG, **(cfg or {})}
+    seed = 1234  # run_noise calls np.random.seed(seed) at the start of every noise level
+    jobs = [(n, seed, nsim, threads, cfg) for n in noises]
     res = [run_noise(job) for job in jobs]
-    return [np.array([r[i] for r in res]) for i in range(4)]   # sigma, bias, cl_mean, cl_std
+    out = [np.array([r[i] for r in res]) for i in range(4)]   # sigma, bias, cl_mean, cl_std
+    diag = {k: np.array([r[4][k] for r in res]) for k in res[0][4]}
+    return (*out, diag)
 
 # ---------------------------------------------------------------- main
 if __name__ == "__main__":
@@ -323,19 +363,36 @@ if __name__ == "__main__":
     parser.add_argument("filename", help="Name of the output .npz file")
     parser.add_argument("--save-spectra", action="store_true", help="also save mean/std of the binned EE spectrum per noise level")
     parser.add_argument("--class-mask", action="store_true", help="add the CLASS declination cut")
+    parser.add_argument("--noise23", type=float, default=0.0, help="23 GHz Q/U noise, uK-arcmin")
+    parser.add_argument("--noise353", type=float, default=0.0, help="353 GHz Q/U noise, uK-arcmin")
+    parser.add_argument("--reg-mode", choices=["fixedpoint", "legacy"], default="fixedpoint",
+                        help="fixedpoint: reg = sum_k w_k^2 sigma_k^2 + reg_sigma^2 solved per sim; legacy: sigma_93^2 + reg_sigma^2")
+    parser.add_argument("--noisevar-mode", choices=["white", "93"], default="white",
+                        help="white: xQML NoiseVar from the ILC-weighted noise, averaged over pilots; 93: 93 GHz noise only (old)")
+    parser.add_argument("--n-pilot", type=int, default=10, help="pilot sims per noise level for --noisevar-mode white")
+    parser.add_argument("--dell", type=int, default=DELL, help="ell bin width for xQML")
+    parser.add_argument("--galmask", choices=["f60", "none"], default="f60", help="f60 (default) or no galactic mask")
     args = parser.parse_args()
+    set_bins(args.dell)
+    cfg = dict(noise23=args.noise23, noise353=args.noise353, reg_mode=args.reg_mode,
+               noisevar_mode=args.noisevar_mode, n_pilot=args.n_pilot)
     os.makedirs(os.path.dirname(args.filename) or ".", exist_ok=True)  # before the long run, so a bad path fails right away
 
-    mask = create_mask(filename, class_mask=args.class_mask, nside=nside_xqml)
+    if args.galmask == "f60":
+        mask = create_mask(FILENAME, class_mask=args.class_mask, nside=nside_xqml)
+    else:
+        mask = np.ones(hp.nside2npix(nside_xqml), dtype=bool)
 
     # Gram matrices built once and reused for every noise level
     pre0 = pilc.setup(m128, nside_sim, true_spectra_sim[1:3], lmax=32, spin=2, reg=1.0)  # reg is a placeholder
 
     noises = np.arange(0,105,5, dtype=float)
     noises[0] = 0.1  # avoid zero noise for xQML
-    sigma, bias, cl_mean, cl_std = sigma_tau_plot_parallel(noises, 400, threads=8)
+    sigma, bias, cl_mean, cl_std, diag = sigma_tau_plot_parallel(noises, 200, threads=4, cfg=cfg)
     extra = dict(ell_bins=ell_bins_xqml, cl_mean=cl_mean, cl_std=cl_std) if args.save_spectra else {}
-    np.savez(args.filename, noises=noises, sigma=sigma, bias=bias, **extra)
+    np.savez(args.filename, noises=noises, sigma=sigma, bias=bias, dell=args.dell, **cfg,
+             **{f"diag_{k}": v for k, v in diag.items()}, **extra)
 
 
-# usage: OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8 MKL_NUM_THREADS=8 python sims.py results.npz --save-spectra --class-mask
+# usage: OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 python sims.py results/f60_noise90only4.npz --save-spectra --reg-mode fixedpoint --class-mask
+# with 23/353 noise: ... python sims.py results/X.npz --save-spectra --class-mask --noise23 400 --noise353 600
