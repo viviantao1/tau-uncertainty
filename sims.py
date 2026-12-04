@@ -13,10 +13,10 @@ import argparse
 # ---------------------------------------------------------------- constants
 pars = camb.CAMBparams()
 
-lmax_sim = 32
 nside_sim = 128
-lmax_xqml = 32
 nside_xqml = 16
+lmax_sim = 30
+lmax_xqml = 30
 ls_sim = np.arange(2, lmax_sim+1)
 ls_xqml = np.arange(2, lmax_xqml+1)
 
@@ -102,24 +102,22 @@ tau_grid = np.linspace(grid_min, grid_max, grid_size)
 EE_grid = EE_cubicspline(tau_grid)
 
 def set_bins(dell):
-    # (re)builds the ell binning globals for bin width dell
+    # (re)builds the ell binning globals; dell is an int bin width or "hybrid"
     global DELL, bins, ell_bins_xqml, EE_grid_binned_xqml
     DELL = dell
-    lmins = np.arange(2, lmax_xqml + 1 - DELL + 1, DELL)[:(lmax_xqml - 1) // DELL]
-    lmaxs = lmins + DELL
-    lmaxs[-1] = lmax_xqml + 1  # fromdeltal drops leftover ells, unmodelled power leaks into all bins
-
-    #hybrid method
-    ell_split = 11   # ells below this each get their own bin
-    ell_top   = 30   # last ell included in the binning
-    DELL = 3
-
-    lmins = np.concatenate([
-        np.arange(2, ell_split),              # 2, 3, ..., 10
-        np.arange(ell_split, ell_top + 1, DELL)  # 11, 14, ..., 29
-    ])
-    lmaxs = np.append(lmins[1:], ell_top + 1)    # exclusive upper edges
-    #end hybrid method
+    if dell == "hybrid":
+        ell_split = 11   # ells below this each get their own bin
+        ell_top   = 30   # last ell included in the binning
+        width     = 3
+        lmins = np.concatenate([
+            np.arange(2, ell_split),               # 2, 3, ..., 10
+            np.arange(ell_split, ell_top + 1, width)  # 11, 14, ..., 29
+        ])
+        lmaxs = np.append(lmins[1:], ell_top + 1)    # exclusive upper edges
+    else:
+        lmins = np.arange(2, lmax_xqml + 1 - DELL + 1, DELL)[:(lmax_xqml - 1) // DELL]
+        lmaxs = lmins + DELL
+        lmaxs[-1] = lmax_xqml + 1  # fromdeltal drops leftover ells, unmodelled power leaks into all bins
 
     bins = xqml.Bins(lmins, lmaxs)
     ell_bins_xqml = bins.lbin
@@ -140,7 +138,8 @@ clth_xqml = np.array([
 
 # ---------------------------------------------------------------- masks
 def create_mask (filename, class_mask=True, nside=nside_xqml):
-    m = hp.read_map(filename)
+    # filename=None: no galactic mask (full sky, or CLASS_only with class_mask)
+    m = hp.read_map(filename) if filename else np.ones(hp.nside2npix(nside), dtype=bool)
     if class_mask:
         mask_class = mt.dec_mask(nside, [-74, 28], coord='C')
         return mask_class & m
@@ -392,13 +391,14 @@ DEFAULT_CFG = dict(noise23=0.0, noise353=0.0, reg_mode="fixedpoint", noisevar_mo
 
 def run_noise(args):
     n, seed, nsim, threads, cfg = args
-    global pre                                   # ilc() reads the global `pre`
+    n = n * np.sqrt(2) # noises[] is the full-map 90 GHz depth, each of the two cross-spectrum splits has sqrt(2) more
+    global pre # ilc() reads the global `pre`
     sigma_pix, _, _ = noise_calcs(n, nside_sim)
     # legacy: reg from the 93 GHz noise only; fixedpoint: ilc() solves reg per sim from pre0's eigendecomposition
     pre = pilc.with_reg(pre0, sigma_pix**2 + reg_sigma**2) if cfg["reg_mode"] == "legacy" else pre0
     ilc_kw = dict(noise23=cfg["noise23"], noise353=cfg["noise353"], reg_mode=cfg["reg_mode"],
                   ell_knee=cfg["ell_knee"], alpha=cfg["alpha"])
-    noise_k = np.array([cfg["noise23"], n, cfg["noise353"]])   # uK-arcmin per channel (23, 93, 353)
+    noise_k = np.array([cfg["noise23"], n, cfg["noise353"]]) # uK-arcmin per channel (23, 93, 353)
 
     with threadpool_limits(limits=threads):
         sigma_pix_xqml, noise_eff_pilot, NoiseVar, sigma_reg = None, np.nan, None, 0.0
@@ -451,8 +451,9 @@ if __name__ == "__main__":
     parser.add_argument("--alpha", type=float, default=0.0, help="1/ell noise slope: N_ell = N0[1 + (ell/ell_knee)^-alpha]")
     parser.add_argument("--reg-noise", type=float, default=REG_NOISE,
                         help="regularization noise added to the downgraded maps in --noisevar-mode analytic, uK-arcmin")
-    parser.add_argument("--dell", type=int, default=DELL, help="ell bin width for xQML")
-    parser.add_argument("--galmask", choices=["f60", "none"], default="f60", help="f60 (default) or no galactic mask")
+    parser.add_argument("--dell", type=lambda v: v if v == "hybrid" else int(v), default=DELL,
+                        help="ell bin width for xQML, or 'hybrid' (single ells 2-10, width 3 to ell 30)")
+    parser.add_argument("--galmask", choices=["f60", "none"], default="f60", help="f60 (default) or no galactic mask; none + --class-mask = CLASS_only")
     args = parser.parse_args()
     set_bins(args.dell)
     cfg = dict(noise23=args.noise23, noise353=args.noise353, reg_mode=args.reg_mode,
@@ -460,10 +461,7 @@ if __name__ == "__main__":
                ell_knee=args.ell_knee, alpha=args.alpha, reg_noise=args.reg_noise)
     os.makedirs(os.path.dirname(args.filename) or ".", exist_ok=True)  # before the long run, so a bad path fails right away
 
-    if args.galmask == "f60":
-        mask = create_mask(FILENAME, class_mask=args.class_mask, nside=nside_xqml)
-    else:
-        mask = np.ones(hp.nside2npix(nside_xqml), dtype=bool)
+    mask = create_mask(FILENAME if args.galmask == "f60" else None, class_mask=args.class_mask, nside=nside_xqml)
 
     # Gram matrices built once and reused for every noise level
     pre0 = pilc.setup(m128, nside_sim, true_spectra_sim[1:3], lmax=32, spin=2, reg=1.0)  # reg is a placeholder
