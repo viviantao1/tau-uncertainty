@@ -20,6 +20,7 @@ RUNS=(
   "f60_fg_noise_fixedpoint  --noise23 400 --noise353 600"
   "f60_93only_fixedpoint    --noise23 0   --noise353 0"
   # "f60_fg_noise_legacy    --noise23 400 --noise353 600 --reg-mode legacy --noisevar-mode 93"
+  # "f60_fg_noise_white     --noise23 400 --noise353 600 --noisevar-mode white"   # old sigma^2 I NoiseVar
 )
 
 # ---------------------------------------------------------------- environment
