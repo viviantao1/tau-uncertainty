@@ -46,8 +46,6 @@ def get_Clhat(tau, lmax, raw_cl=True,
     TT, EE, BB, TE = powers.T
     return np.array([TT, EE, BB, TE])
 
-true_spectra_sim = get_Clhat(true_tau, lmax=lmax_sim) # ensemble average power spectrum for higher resolution maps
-true_spectra_xqml = get_Clhat(true_tau, lmax=lmax_xqml) # ensemble average power spectrum for xqml
 
 # ---------------------------------------------------------------- foregrounds (cached)
 os.makedirs(CACHE, exist_ok=True)
@@ -128,13 +126,21 @@ ell_xqml = np.arange(2, lmax_xqml+1)
 ell_index_xqml = np.array([np.where(ls_xqml == L)[0][0] for L in ell_xqml])
 ell_grid = np.arange(EE_grid.shape[1])
 
-EE_input_xqml = np.array(true_spectra_xqml[1][:lmax_xqml + 1], copy=True)
-EE_input_xqml[ell_xqml] = EE_cubicspline(0.054)[ell_xqml]
-clth_xqml = np.array([
-    true_spectra_xqml[0][:lmax_xqml + 1],
-    EE_input_xqml,
-    true_spectra_xqml[2][:lmax_xqml + 1],
-    true_spectra_xqml[3][:lmax_xqml + 1]])
+def set_tau(tau):
+    # (re)builds the input-tau globals: simulated CMB spectrum, xQML fiducial spectrum, and the tau that bias is measured from
+    global true_tau, true_spectra_sim, true_spectra_xqml, clth_xqml
+    true_tau = tau
+    true_spectra_sim = get_Clhat(true_tau, lmax=lmax_sim) # ensemble average power spectrum for higher resolution maps
+    true_spectra_xqml = get_Clhat(true_tau, lmax=lmax_xqml) # ensemble average power spectrum for xqml
+    EE_input_xqml = np.array(true_spectra_xqml[1][:lmax_xqml + 1], copy=True)
+    EE_input_xqml[ell_xqml] = EE_cubicspline(true_tau)[ell_xqml]
+    clth_xqml = np.array([
+        true_spectra_xqml[0][:lmax_xqml + 1],
+        EE_input_xqml,
+        true_spectra_xqml[2][:lmax_xqml + 1],
+        true_spectra_xqml[3][:lmax_xqml + 1]])
+
+set_tau(true_tau)
 
 # ---------------------------------------------------------------- masks
 def create_mask (filename, class_mask=True, nside=nside_xqml):
@@ -367,7 +373,8 @@ def run_full_simulations(noise, nside_sim, nside_xqml, fwhm, mask, num_simulatio
 
     return np.array(tau_estimates), np.array(cls), infos, icovariance_EE   # (nsim,), (nsim, nbins), per-sim ILC info, (nbins, nbins)
 
-def sigma_tau_fisher(icovariance_EE, tau=true_tau):
+def sigma_tau_fisher(icovariance_EE, tau=None):
+    tau = true_tau if tau is None else tau
     # Fisher error on tau from the xQML EE covariance, the same icovariance_EE the chi2 fit uses
     i = np.argmin(abs(tau_grid - tau))
     d = (EE_grid_binned_xqml[i + 1] - EE_grid_binned_xqml[i - 1]) / (tau_grid[i + 1] - tau_grid[i - 1])
@@ -382,7 +389,7 @@ def sigma_tau_plot(noises, nsim):
         print(n)
         auto = run_full_simulations(n, nside_sim, nside_xqml, 9, mask, nsim)[0]
         sigma_tau.append(auto.std())
-        bias_tau.append(auto.mean() - 0.054)
+        bias_tau.append(auto.mean() - true_tau)
 
     return np.array(sigma_tau), np.array(bias_tau)
 
@@ -421,7 +428,7 @@ def run_noise(args):
     diag = dict(noise_eff_pilot=noise_eff_pilot, noise_eff_mean=noise_eff.mean(), noise_eff_std=noise_eff.std(),
                 reg_mean=np.mean([i["reg"] for i in infos]), w_mean=w.mean(axis=0), w_std=w.std(axis=0),
                 n_iter_max=max(i["n_iter"] for i in infos), sigma_tau_fisher=sigma_tau_fisher(icov))
-    return auto.std(), auto.mean() - 0.054, cls.mean(axis=0), cls.std(axis=0), diag
+    return auto.std(), auto.mean() - true_tau, cls.mean(axis=0), cls.std(axis=0), diag
 
 def sigma_tau_plot_parallel(noises, nsim, threads=2, cfg=None):
     # runs one noise level at a time: forking after CAMB/pilc.setup used threads can hang
@@ -453,8 +460,10 @@ if __name__ == "__main__":
                         help="regularization noise added to the downgraded maps in --noisevar-mode analytic, uK-arcmin")
     parser.add_argument("--dell", type=lambda v: v if v == "hybrid" else int(v), default=DELL,
                         help="ell bin width for xQML, or 'hybrid' (single ells 2-10, width 3 to ell 30)")
+    parser.add_argument("--true-tau", type=float, default=true_tau, help="input tau for the simulated CMB (and the xQML fiducial)")
     parser.add_argument("--galmask", choices=["f60", "none"], default="f60", help="f60 (default) or no galactic mask; none + --class-mask = CLASS_only")
     args = parser.parse_args()
+    set_tau(args.true_tau)
     set_bins(args.dell)
     cfg = dict(noise23=args.noise23, noise353=args.noise353, reg_mode=args.reg_mode,
                noisevar_mode=args.noisevar_mode, n_pilot=args.n_pilot,
@@ -470,7 +479,7 @@ if __name__ == "__main__":
     noises[0] = 0.1  # avoid zero noise for xQML
     sigma, bias, cl_mean, cl_std, diag = sigma_tau_plot_parallel(noises, 200, threads=5, cfg=cfg)
     extra = dict(ell_bins=ell_bins_xqml, cl_mean=cl_mean, cl_std=cl_std) if args.save_spectra else {}
-    np.savez(args.filename, noises=noises, sigma=sigma, bias=bias, dell=args.dell, **cfg,
+    np.savez(args.filename, noises=noises, sigma=sigma, bias=bias, dell=args.dell, true_tau=args.true_tau, **cfg,
              **{f"diag_{k}": v for k, v in diag.items()}, **extra)
 
 
