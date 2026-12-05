@@ -456,8 +456,7 @@ if __name__ == "__main__":
                         help="analytic: full beamed white + 1/ell noise covariance of the ILC-weighted map, plus regularization noise; "
                              "white (old): sigma^2 I from the ILC-weighted noise, averaged over pilots; 93 (older): 93 GHz noise only")
     parser.add_argument("--n-pilot", type=int, default=10, help="pilot sims per noise level for --noisevar-mode analytic/white")
-    parser.add_argument("--ell-knee", type=float, default=0.0, help="1/ell noise knee, shared by all channels; 0 = white noise only")
-    parser.add_argument("--alpha", type=float, default=0.0, help="1/ell noise slope: N_ell = N0[1 + (ell/ell_knee)^-alpha]")
+    parser.add_argument("--noisetype", choices=["white", "red"], default="white", help="white noise or 1/ell noise slope: N_ell = N0[1 + (ell/ell_knee)^-alpha]")
     parser.add_argument("--reg-noise", type=float, default=REG_NOISE,
                         help="regularization noise added to the downgraded maps in --noisevar-mode analytic, uK-arcmin")
     parser.add_argument("--dell", type=lambda v: v if v == "hybrid" else int(v), default=DELL,
@@ -467,9 +466,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     set_tau(args.true_tau)
     set_bins(args.dell)
+    ell_knee, alpha = (17.0, 1.73) if args.noisetype == "red" else (0.0, 0.0)
     cfg = dict(noise23=args.noise23, noise353=args.noise353, reg_mode=args.reg_mode,
                noisevar_mode=args.noisevar_mode, n_pilot=args.n_pilot,
-               ell_knee=args.ell_knee, alpha=args.alpha, reg_noise=args.reg_noise)
+               ell_knee=ell_knee, alpha=alpha, reg_noise=args.reg_noise)
     os.makedirs(os.path.dirname(args.filename) or ".", exist_ok=True)  # before the long run, so a bad path fails right away
 
     mask = create_mask(FILENAME if args.galmask == "f60" else None, class_mask=args.class_mask, nside=nside_xqml)
