@@ -26,8 +26,10 @@ DELL = 3
 reg_sigma = 0.02 * nside_sim / nside_xqml
 REG_NOISE = 0.03  # uK-arcmin, regularization noise for --noisevar-mode analytic: cond(S + N) ~ 2e8 at 0.1 uK-arcmin noise (check_noise_model.py)
 
-FILENAME = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
-filename128 = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f070_nside128_C.fits"
+# FILENAME = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
+FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f060_nside16_C.fits"
+# filename128 = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f070_nside128_C.fits"
+filename128 = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside128_C.fits"
 CACHE = "cache"   # delete this folder to force a recompute
 
 # ---------------------------------------------------------------- theory spectra
@@ -477,7 +479,7 @@ if __name__ == "__main__":
 
     noises = np.arange(0,105,5, dtype=float)
     noises[0] = 0.1  # avoid zero noise for xQML
-    sigma, bias, cl_mean, cl_std, diag = sigma_tau_plot_parallel(noises, 200, threads=5, cfg=cfg)
+    sigma, bias, cl_mean, cl_std, diag = sigma_tau_plot_parallel(noises, 200, threads=8, cfg=cfg)
     extra = dict(ell_bins=ell_bins_xqml, cl_mean=cl_mean, cl_std=cl_std) if args.save_spectra else {}
     np.savez(args.filename, noises=noises, sigma=sigma, bias=bias, dell=args.dell, true_tau=args.true_tau, **cfg,
              **{f"diag_{k}": v for k, v in diag.items()}, **extra)
