@@ -27,9 +27,10 @@ reg_sigma = 0.02 * nside_sim / nside_xqml
 REG_NOISE = 0.03  # uK-arcmin, regularization noise for --noisevar-mode analytic: cond(S + N) ~ 2e8 at 0.1 uK-arcmin noise (check_noise_model.py)
 
 # FILENAME = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
-# FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f060_nside16_C.fits" #f60
-# FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside16_C.fits" #f70
-FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f050_nside16_C.fits" #f50
+GALMASKS = {"f50": "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f050_nside16_C.fits",
+            "f60": "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f060_nside16_C.fits",
+            "f70": "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside16_C.fits"}
+FILENAME = GALMASKS["f50"]
 # filename128 = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f070_nside128_C.fits"
 filename128 = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside128_C.fits"
 CACHE = "cache"   # delete this folder to force a recompute
@@ -464,7 +465,8 @@ if __name__ == "__main__":
     parser.add_argument("--dell", type=lambda v: v if v == "hybrid" else int(v), default=DELL,
                         help="ell bin width for xQML, or 'hybrid' (single ells 2-10, width 3 to ell 30)")
     parser.add_argument("--true-tau", type=float, default=true_tau, help="input tau for the simulated CMB (and the xQML fiducial)")
-    parser.add_argument("--galmask", choices=["f60", "none"], default="f60", help="f60 (default) or no galactic mask; none + --class-mask = CLASS_only")
+    parser.add_argument("--galmask", choices=["f50", "f60", "f70", "full"], default="f60",
+                        help="galactic mask for xQML (default f60); full = no galactic mask; full + --class-mask = CLASS_only. ILC always uses f70")
     args = parser.parse_args()
     set_tau(args.true_tau)
     set_bins(args.dell)
@@ -474,7 +476,7 @@ if __name__ == "__main__":
                ell_knee=ell_knee, alpha=alpha, reg_noise=args.reg_noise)
     os.makedirs(os.path.dirname(args.filename) or ".", exist_ok=True)  # before the long run, so a bad path fails right away
 
-    mask = create_mask(FILENAME if args.galmask == "f60" else None, class_mask=args.class_mask, nside=nside_xqml)
+    mask = create_mask(GALMASKS.get(args.galmask), class_mask=args.class_mask, nside=nside_xqml)
 
     # Gram matrices built once and reused for every noise level
     pre0 = pilc.setup(m128, nside_sim, true_spectra_sim[1:3], lmax=32, spin=2, reg=1.0)  # reg is a placeholder
