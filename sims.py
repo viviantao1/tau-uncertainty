@@ -27,7 +27,9 @@ reg_sigma = 0.02 * nside_sim / nside_xqml
 REG_NOISE = 0.03  # uK-arcmin, regularization noise for --noisevar-mode analytic: cond(S + N) ~ 2e8 at 0.1 uK-arcmin noise (check_noise_model.py)
 
 # FILENAME = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f060_nside16_C.fits"
-FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f060_nside16_C.fits"
+# FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f060_nside16_C.fits" #f60
+# FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside16_C.fits" #f70
+FILENAME = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f050_nside16_C.fits" #f50
 # filename128 = "/data/users/class/mapmaking_in/input_maps/mask/SRoll2_lowell_f070_nside128_C.fits"
 filename128 = "/weka/scratch/jhu/tmarria1/vtao1/maps/masks/SRoll2_lowell_f070_nside128_C.fits"
 CACHE = "cache"   # delete this folder to force a recompute
